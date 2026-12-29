@@ -2,7 +2,7 @@
   "name": "claude-account-switcher",
   "displayName": "Claude Account Switcher",
   "description": "Sidebar panel that shows usage for each Claude Code account and switches between them.",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "publisher": "local",
   "engines": { "vscode": "^1.90.0" },
   "categories": ["Other"],

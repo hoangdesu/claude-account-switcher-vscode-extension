@@ -1,3 +1,4 @@
+const { execFile } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
@@ -11,12 +12,15 @@ const CACHE_MS = 60 * 1000;
 const REFRESH_MS = 5 * 60 * 1000;
 const ERROR_REFRESH_MS = 30 * 1000;
 const RETRY_DELAYS_MS = [1000, 4000];
+const KEYCHAIN_NOT_FOUND = 44;
 const WINDOWS = [['five_hour', '5-hour'], ['seven_day', '7-day']];
 const home = () => os.homedir();
 const defaultDir = () => path.join(home(), '.claude');
 
 const settings = () => vscode.workspace.getConfiguration('claudeCode');
 const escapeHtml = (text) => String(text).replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
+// path.relative() ignores case on Windows, where C:\Users and c:\users are the same directory.
+const sameDir = (a, b) => path.relative(a, b) === '';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let log;
 
@@ -65,10 +69,51 @@ function describeError(error) {
     return cause?.code ?? cause?.errors?.[0]?.code ?? cause?.message ?? error?.name ?? String(error);
 }
 
+// Claude Code names the item after its config directory, except for the default account.
+function keychainService(dir) {
+    const hash = crypto.createHash('sha256').update(dir.normalize('NFC')).digest('hex').slice(0, 8);
+    return `Claude Code-credentials${dir === defaultDir() ? '' : `-${hash}`}`;
+}
+
+function keychainAccount() {
+    const user = process.env.USER || os.userInfo().username;
+    return /^[a-zA-Z0-9._-]+$/.test(user) ? user : 'claude-code-user';
+}
+
+function readKeychain(dir) {
+    const args = ['find-generic-password', '-a', keychainAccount(), '-w', '-s', keychainService(dir)];
+    return new Promise((resolve, reject) => {
+        execFile('/usr/bin/security', args, { timeout: 15000 }, (error, stdout) => {
+            if (error && error.code !== KEYCHAIN_NOT_FOUND) {
+                // Not the error itself: keep whatever the command printed out of the log.
+                reject(new Error(`security exited with ${error.code ?? error.signal}`));
+                return;
+            }
+            try {
+                resolve(error ? undefined : JSON.parse(stdout));
+            } catch {
+                reject(new Error('unreadable Keychain item'));
+            }
+        });
+    });
+}
+
+// macOS keeps logins in the Keychain and only falls back to the file, which may be a stale leftover.
+async function readOauth(dir) {
+    const stored = process.platform === 'darwin' ? await readKeychain(dir) : undefined;
+    return (stored ?? readJson(path.join(dir, '.credentials.json')))?.claudeAiOauth;
+}
+
 // Never refreshes the token: that may rotate it and log the CLI out of this account.
 // Network errors and 5xx are retried, and marked transient so the view keeps the last good usage.
 async function fetchUsage(dir) {
-    const oauth = readJson(path.join(dir, '.credentials.json'))?.claudeAiOauth;
+    let oauth;
+    try {
+        oauth = await readOauth(dir);
+    } catch (error) {
+        log.warn(`${dir}: ${error.message}`);
+        return { error: 'Could not read the login from the Keychain. Unlock it and refresh.', transient: true };
+    }
     if (!oauth?.accessToken) {
         return { error: 'Not signed in.' };
     }
@@ -228,7 +273,7 @@ class UsageView {
     render() {
         if (this.view) {
             const current = currentDir();
-            const accounts = discoverDirs().map((dir) => renderAccount(dir, dir === current, this.results.get(dir))).join('');
+            const accounts = discoverDirs().map((dir) => renderAccount(dir, sameDir(dir, current), this.results.get(dir))).join('');
             this.view.webview.html = renderPage(accounts, this.updatedAt);
         }
     }
